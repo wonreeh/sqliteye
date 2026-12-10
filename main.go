@@ -25,7 +25,7 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("sqliteye", flag.ContinueOnError)
 	themeName := flags.String("theme", "dark", "color theme: dark or light")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: sqliteye [--theme dark|light] <database.db>\n\nBrowse an existing SQLite database in read-only mode.\n\nOptions:")
+		fmt.Fprintln(flags.Output(), "Usage: sqliteye [-theme dark|light] <database.db>\n\nBrowse an existing SQLite database in read-only mode.\n\nOptions:")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {

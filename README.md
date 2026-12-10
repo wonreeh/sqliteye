@@ -51,11 +51,11 @@ go build .
 
 ## 테마
 
-기본 테마는 `dark`입니다. `--theme` 옵션은 DB 경로 앞에 지정합니다.
+기본 테마는 `dark`입니다. `-theme` 옵션은 DB 경로 앞에 지정합니다.
 
 ```sh
-go run . --theme dark testdata/demo.db
-go run . --theme light testdata/demo.db
+go run . -theme dark testdata/demo.db
+go run . -theme light testdata/demo.db
 ```
 
 지원하는 색상 표현 범위는 터미널 설정에 따라 달라질 수 있습니다.
@@ -63,7 +63,7 @@ go run . --theme light testdata/demo.db
 현재 실행에서만 설정을 해제하려면 다음처럼 실행합니다.
 
 ```sh
-env -u NO_COLOR go run . --theme dark testdata/demo.db
+env -u NO_COLOR go run . -theme dark testdata/demo.db
 ```
 
 ## 테스트용 DB
