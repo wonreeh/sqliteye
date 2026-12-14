@@ -32,18 +32,18 @@ type previewMsg struct {
 }
 
 type model struct {
-	ctx             context.Context
-	store           *db.Store
-	path            string
-	theme           Theme
-	styles          styles
-	width           int
-	height          int
-	objects         []db.Object
-	list            table.Model
-	grid            table.Model
+	ctx     context.Context
+	store   *db.Store
+	path    string
+	theme   Theme
+	styles  styles
+	width   int
+	height  int
+	objects []db.Object
+	list    table.Model
+	resultGrid
+	query           *queryScreen
 	preview         db.Preview
-	column          int
 	dataFocus       bool
 	loading         bool
 	loadingMore     bool
@@ -57,13 +57,13 @@ type model struct {
 
 func New(ctx context.Context, store *db.Store, path string, theme Theme) tea.Model {
 	return &model{
-		ctx:    ctx,
-		store:  store,
-		path:   path,
-		theme:  theme,
-		styles: newStyles(theme),
-		list:   table.New(table.WithFocused(true), table.WithStyles(theme.tableStyles(true, 0))),
-		grid:   table.New(table.WithStyles(theme.tableStyles(false, 0))),
+		ctx:        ctx,
+		store:      store,
+		path:       path,
+		theme:      theme,
+		styles:     newStyles(theme),
+		list:       table.New(table.WithFocused(true), table.WithStyles(theme.tableStyles(true, 0))),
+		resultGrid: newResultGrid(theme),
 	}
 }
 
@@ -126,6 +126,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.resize()
+	case queryMsg:
+		return m, m.queryResult(msg)
 	case schemaMsg:
 		m.schemaResult(msg)
 	case objectsMsg:
@@ -143,6 +145,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.list.SetRows(rows)
 		m.list.GotoTop()
+		if m.queryActive() {
+			m.query.browseCursor = 0
+		}
 		m.grid.SetRows(nil)
 		m.resize()
 		return m, m.loadPreview()
@@ -172,7 +177,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize()
 		m.grid.GotoTop()
 	case tea.KeyPressMsg:
-		if msg.String() == "q" || msg.String() == "ctrl+c" {
+		editing := m.queryActive() && m.query.focus == focusEditor && m.schema == nil
+		if msg.String() == "ctrl+c" || (msg.String() == "x" && !editing) {
+			if m.queryActive() {
+				m.query.stop()
+			}
 			if m.cancel != nil {
 				m.cancel()
 			}
@@ -182,7 +191,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.schema != nil {
 			return m.updateSchema(msg)
 		}
+		if m.queryActive() {
+			return m, m.updateQuery(msg)
+		}
 		switch msg.String() {
+		case "q":
+			return m, m.openQuery()
 		case "s":
 			return m, m.openSchema()
 		case "r":
@@ -230,6 +244,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.loadPreview()
 			}
 		}
+	default:
+		if m.schema == nil && m.queryActive() && m.query.focus == focusEditor {
+			return m, m.query.edit(msg)
+		}
 	}
 	return m, nil
 }
@@ -248,7 +266,7 @@ func (m *model) focus(data bool) {
 }
 
 func (m *model) resize() {
-	left := min(36, max(24, m.width/3))
+	left := m.listWidth()
 	right := max(10, m.width-left-2)
 	height := max(3, m.height-6)
 	m.list.SetColumns([]table.Column{
@@ -257,67 +275,29 @@ func (m *model) resize() {
 	})
 	m.list.SetWidth(left - 2)
 	m.list.SetHeight(height)
-	m.grid.SetWidth(right)
-
-	var columns []table.Column
-	used := 0
-	for i := m.column; i < len(m.preview.Columns); i++ {
-		width := max(8, min(24, lipgloss.Width(display(m.preview.Columns[i]))))
-		for _, row := range m.preview.Rows {
-			width = max(width, min(24, lipgloss.Width(display(row[i]))))
-		}
-		if used+width+2 > right && len(columns) > 0 {
-			break
-		}
-		width = min(width, right-used-2)
-		columns = append(columns, table.Column{Title: display(m.preview.Columns[i]), Width: width})
-		used += width + 2
-	}
-	// Clear rows first because a newly selected table may have fewer columns.
-	cursor := m.grid.Cursor()
-	m.grid.SetRows(nil)
-	m.grid.SetColumns(columns)
-	m.grid.SetHeight(height)
-	rows := make([]table.Row, len(m.preview.Rows))
-	for i, values := range m.preview.Rows {
-		for j := range columns {
-			rows[i] = append(rows[i], display(values[m.column+j]))
-		}
-	}
-	m.grid.SetRows(rows)
-	m.grid.SetCursor(cursor)
+	m.resultGrid.resize(m.preview.Columns, m.preview.Rows, right, height)
 	m.list.SetStyles(m.theme.tableStyles(!m.dataFocus, m.list.Width()))
 	m.grid.SetStyles(m.theme.tableStyles(m.dataFocus, m.grid.Width()))
+	if m.queryActive() {
+		m.resizeQuery()
+	}
 	if m.schema != nil {
 		m.schema.resize(m.width, m.height)
 	}
 }
 
 func (m *model) canScrollColumns() (left, right bool) {
-	if (m.loading && !m.loadingMore) || m.err != nil || len(m.preview.Columns) == 0 {
+	if (m.loading && !m.loadingMore) || m.err != nil {
 		return false, false
 	}
-	return m.column > 0, m.column+len(m.grid.Columns()) < len(m.preview.Columns)
+	return m.scrollable(len(m.preview.Columns))
 }
 
 func (m *model) previewTitle(name string, width int) string {
-	if (m.loading && !m.loadingMore) || m.err != nil || len(m.preview.Columns) == 0 {
+	if (m.loading && !m.loadingMore) || m.err != nil {
 		return m.styles.title.MaxWidth(width).Render(name)
 	}
-	arrow := func(symbol string, enabled bool) string {
-		if enabled {
-			return m.styles.accent.Bold(true).Render(symbol)
-		}
-		return m.styles.muted.Render("·")
-	}
-	left, right := m.canScrollColumns()
-	last := min(m.column+len(m.grid.Columns()), len(m.preview.Columns))
-	rangeText := fmt.Sprintf(" %d–%d/%d ", m.column+1, last, len(m.preview.Columns))
-	navigation := arrow("←", left) + m.styles.muted.Render(rangeText) + arrow("→", right)
-	title := m.styles.title.MaxWidth(max(0, width-lipgloss.Width(navigation)-1)).Render(name)
-	gap := max(1, width-lipgloss.Width(title)-lipgloss.Width(navigation))
-	// Each rendered segment resets terminal attributes; style the gap explicitly.
-	return title + m.styles.app.Render(strings.Repeat(" ", gap)) + navigation
+	return m.resultGrid.title(m.styles, name, m.preview.Columns, width)
 }
 
 func (m *model) View() tea.View {
@@ -325,26 +305,21 @@ func (m *model) View() tea.View {
 	view.AltScreen = true
 	if m.width < 60 || m.height < 12 {
 		view.SetContent(m.styles.app.Width(m.width).Height(m.height).
-			Render("sqliteye\nResize the terminal to at least 60 × 12.\nq: quit"))
+			Render("sqliteye\nResize the terminal to at least 60 × 12.\nctrl+c: exit"))
 		return view
 	}
 	if m.schema != nil {
 		return m.schemaView()
 	}
-	left := min(36, max(24, m.width/3))
-	panel := func(content string, width int, focused bool) string {
-		style := m.styles.panel
-		if focused {
-			style = m.styles.focusedPanel
-		}
-		return style.Width(width).Height(m.height - 3).Render(content)
+	if m.queryActive() {
+		return m.queryView()
 	}
 	name := "Preview"
 	if len(m.objects) > 0 {
 		name = display(m.objects[m.list.Cursor()].Name)
 	}
 	body := m.grid.View()
-	status := fmt.Sprintf("%d rows", len(m.preview.Rows))
+	status := rowCount(len(m.preview.Rows))
 	statusStyle := m.styles.status
 	if m.preview.HasMore {
 		status += " · n: more"
@@ -353,7 +328,7 @@ func (m *model) View() tea.View {
 		status += " · all loaded"
 	}
 	if m.loadingMore {
-		status = fmt.Sprintf("%d rows · loading more…", len(m.preview.Rows))
+		status = rowCount(len(m.preview.Rows)) + " · loading more…"
 		statusStyle = m.styles.accent
 	}
 	status += fmt.Sprintf(" · columns %d–%d/%d", min(m.column+1, len(m.preview.Columns)),
@@ -365,26 +340,42 @@ func (m *model) View() tea.View {
 		body, status = m.styles.error.Render("Unable to load data."), "Error: "+display(m.err.Error())
 		statusStyle = m.styles.error
 	} else if m.moreErr != nil {
-		status = fmt.Sprintf("%d rows · n: retry · %s", len(m.preview.Rows), display(m.moreErr.Error()))
+		status = rowCount(len(m.preview.Rows)) + " · n: retry · " + display(m.moreErr.Error())
 		statusStyle = m.styles.error
 	} else if len(m.objects) == 0 {
 		body, status = m.styles.muted.Render("No tables or views."), "Empty database"
 	} else if len(m.preview.Rows) == 0 {
 		body = m.styles.muted.Render("No rows.")
 	}
-	titleStyle := m.styles.title
-	panels := lipgloss.JoinHorizontal(lipgloss.Top,
-		panel(titleStyle.Render("Tables & views")+"\n"+m.list.View(), left, !m.dataFocus),
-		panel(m.previewTitle(name, m.width-left-2)+"\n"+body, m.width-left, m.dataFocus),
-	)
+	width := m.width - m.listWidth()
+	right := m.panel(m.previewTitle(name, width-2)+"\n"+body, width, m.height-3, m.dataFocus)
+	return m.mainView(right, !m.dataFocus, statusStyle, status,
+		"q: SQL query  s: schema  tab: focus  n: more  x: exit  r: refresh  ↑/↓ j/k: rows  ←/→ h/l: columns")
+}
+
+func (m *model) listWidth() int { return min(36, max(24, m.width/3)) }
+
+func (m *model) panel(content string, width, height int, focused bool) string {
+	style := m.styles.panel
+	if focused {
+		style = m.styles.focusedPanel
+	}
+	return style.Width(width).Height(height).Render(content)
+}
+
+func (m *model) mainView(right string, listFocused bool, statusStyle lipgloss.Style, status, help string) tea.View {
+	view := tea.NewView("")
+	view.AltScreen = true
+	left := m.panel(m.styles.title.Render("Tables & views")+"\n"+m.list.View(), m.listWidth(), m.height-3, listFocused)
+	panels := lipgloss.JoinHorizontal(lipgloss.Top, left, right)
 	line := func(style lipgloss.Style, text string) string {
 		return style.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(text)
 	}
 	view.SetContent(m.styles.app.Width(m.width).Height(m.height).Render(strings.Join([]string{
-		line(titleStyle, "[sqliteye]  "+display(m.path)+"  [read-only]"),
+		line(m.styles.title, "[sqliteye]  "+display(m.path)+"  [read-only]"),
 		panels,
 		line(statusStyle, status),
-		line(m.styles.help, "s: schema  tab: focus  n: more  ↑/↓ j/k: rows  ←/→ h/l: columns  r: refresh  q: quit"),
+		line(m.styles.help, help),
 	}, "\n")))
 	return view
 }

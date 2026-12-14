@@ -296,7 +296,7 @@ func (m *model) schemaView() tea.View {
 	content := strings.Join([]string{
 		line(m.styles.title, "[sqliteye] Schema: "+display(s.object.Name)+" ("+display(s.object.Type)+")"),
 		m.schemaTabBar(), panel, line(statusStyle, status),
-		line(m.styles.help, "esc: back  1–4/tab: section  ↑/↓ j/k: scroll  r: reload  q: quit"),
+		line(m.styles.help, "esc: back  1–4/tab: section  ↑/↓: scroll  r: reload  x: exit"),
 	}, "\n")
 	view := tea.NewView(m.styles.app.Width(m.width).Height(m.height).Render(content))
 	view.AltScreen = true

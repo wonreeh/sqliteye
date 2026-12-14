@@ -4,13 +4,12 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-
-	_ "modernc.org/sqlite"
 )
 
 const PageSize = 100
@@ -27,7 +26,7 @@ type Preview struct {
 }
 
 type Store struct {
-	conn *sql.DB
+	conn, queries *sql.DB
 }
 
 // Open never creates a missing database and never opens it for writing.
@@ -56,10 +55,17 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("read database: %w", err)
 	}
-	return &Store{conn: conn}, nil
+	// Editor SQL has a stricter authorizer than the internal schema queries.
+	queries, err := sql.Open("sqlite", uri.String()+"&_pragma=query_only(1)")
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	queries.SetMaxOpenConns(1)
+	return &Store{conn: conn, queries: queries}, nil
 }
 
-func (s *Store) Close() error { return s.conn.Close() }
+func (s *Store) Close() error { return errors.Join(s.queries.Close(), s.conn.Close()) }
 
 func (s *Store) Objects(ctx context.Context) ([]Object, error) {
 	rows, err := s.conn.QueryContext(ctx, `
@@ -81,18 +87,26 @@ func (s *Store) Objects(ctx context.Context) ([]Object, error) {
 	return objects, rows.Err()
 }
 
+func QuoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 // Preview returns one page. Row order is unspecified without ORDER BY, and
 // external writes between requests can shift rows across OFFSET boundaries.
 func (s *Store) Preview(ctx context.Context, name string, offset int) (Preview, error) {
 	if offset < 0 {
 		return Preview{}, fmt.Errorf("row offset must not be negative")
 	}
-	quoted := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+	quoted := QuoteIdentifier(name)
 	rows, err := s.conn.QueryContext(ctx,
 		"SELECT * FROM main."+quoted+" LIMIT ? OFFSET ?", PageSize+1, offset)
 	if err != nil {
 		return Preview{}, err
 	}
+	return readRows(rows, PageSize)
+}
+
+func readRows(rows *sql.Rows, limit int) (Preview, error) {
 	defer rows.Close()
 	columns, err := rows.Columns()
 	if err != nil {
@@ -100,7 +114,7 @@ func (s *Store) Preview(ctx context.Context, name string, offset int) (Preview, 
 	}
 	result := Preview{Columns: columns}
 	for rows.Next() {
-		if len(result.Rows) == PageSize {
+		if len(result.Rows) == limit {
 			result.HasMore = true
 			break
 		}
